@@ -3,7 +3,41 @@
 All notable changes to this module. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the module uses [semantic versioning](https://semver.org/). Breaking changes come only in a new major version, and each change is listed here. Go versions are dropped only after the Go project stops supporting them.
 
 
-## [1.1.0] - unreleased
+## [1.3.0] - 2026-12-19
+
+### Push sent by Clikgate
+
+- **Added:** `client.Push`: `GetSendingStatus` (`*PushSendingStatus`: both switches, the stored keys' `Credentials`, `CanTurnOn`, `DevicesWithToken`, `TokensDeleteAt` and `Last7Days`), `UpdateSending` (`clikgate.UpdatePushSendingParams{ClikgateSends}`; only the settings you set are sent; returns the stored `*PushSendingSettings`), `SetAPNsCredentials` (`APNsCredentialsParams`: `KeyID`, `TeamID`, `Topic`, `P8`, `Environment`), `SetFCMCredentials` (`FCMCredentialsParams`: `ProjectID` and `ServiceAccountJSON`, the file's text or the parsed file, sent as given), `ListCredentials` (`*PushCredentialList`), `DeleteCredentials(ctx, appID, provider)` and `TestCredentials` (`TestPushCredentialsParams`: `Provider`, `Token`, `ValidateOnly`; returns `*PushTestResult`). A `*PushCredential` never holds the key.
+- **Added:** `client.Flows.PushResults(ctx, flowID, clikgate.FlowPushResultsParams{StepID})`, returning `*FlowPushResults` (per push step: `Delivered`, `Failed`, `Pending`, `Opened` and `FailedByReason`).
+- **Added:** the typed accessor `AsPushCredential` for `app.push_credentials_invalid` (Apple or Firebase refused the app's stored key), and the constants `APNsEnvironmentProduction` and `APNsEnvironmentSandbox`. Providers, statuses and results are plain strings (`PushProviderAPNs`, `PushProviderFCM`).
+- **Added:** error code sentinels `ErrPushCredentialsMissing`, `ErrValidateOnlyNotSupported`, `ErrInvalidAPNsKey`, `ErrTopicMismatch` and `ErrInvalidServiceAccount`.
+- **Added:** `UpdateSending` and `TestCredentials` each send a random idempotency key, reused across retries (`WithIdempotencyKey` sets it); the key uploads (PUT) and `DeleteCredentials` send none, like every PUT and DELETE. An empty app ID, flow ID, provider, token, key field, project ID or service account is an `InvalidRequestError` (`invalid_argument`, `Param` the field) before anything is sent. The p8 key, the service account and device tokens are never logged and never in the errors the SDK makes.
+
+### Uninstalls reported by your server and cart events from your server
+
+- **Added:** `client.Installations`: `ReportUninstalled`, `ReportStillInstalled` and `ReportNoPushToken` (`ReportPushResultParams`; a batch of one, returning its `*PushResultOutcome`), `ReportPushResults` (up to 500 `clikgate.PushResultItem`, returning `*PushResults`) and `GetCheckRequest` (`*UninstallCheckRequest` with its status and answers). `ObservedAt` unset is the client clock's now. Installation IDs are never logged and never in the errors the SDK makes; no method takes a device token.
+- **Added:** the package functions `clikgate.PushResultFromAPNs(status, body)` and `clikgate.PushResultFromFCM(err)`, which read Apple's and Firebase's answer to one push as `PushResultUnregistered`, `PushResultDelivered` or `PushResultOther`.
+- **Added:** `client.Carts.ReportEvents` (`ReportCartEventsParams` with `CustomerID` or `ClickID`, `Consent` and `[]clikgate.CartEvent`), returning `*CartEventsResult` (`Accepted`, `Duplicates`, `Dropped`, `NotStored`). Customer IDs are never logged.
+- **Added:** the webhook event `installation.uninstall_check_requested` (`EventTypeInstallationUninstallCheckRequested`; `EventTypes()` now lists 110 types) and the typed accessor `AsUninstallCheckRequest`. `Install.UninstallSource` is `clikgate_push` or `server_report`.
+- **Added:** error code sentinels `ErrTooManyItems` and `ErrUnknownField`.
+- **Added:** `client.Installations.GetUninstallTracking(ctx, appID)` (`*UninstallTrackingStatus`) and `UpdateUninstallTracking(ctx, appID, clikgate.UpdateUninstallTrackingParams{Enabled, ServerReports, ServerCheckRequests, ClikgatePush})` (`ClikgatePush` is `clikgate.ClikgatePushOn`, `ClikgatePushOff` or `ClikgatePushFollowKeys`; only the settings you set change; returns the stored `*UninstallTrackingSettings`). No setting, or another `ClikgatePush`, is `invalid_argument` before anything is sent.
+- **Added:** an install's `uninstall_source` can also be `clikgate_message_push` (an "unregistered" answer to a flow push Clikgate sent for you).
+- **Changed:** the generated `api` package follows the current public API (uninstall push results, uninstall check requests and server cart events).
+
+## [1.2.0] - not published separately (included in 1.3.0)
+
+### Flows, website messages, discount code lists and customer imports
+
+- **Added:** `client.Flows`: `List` and `ListPage` (`FlowListParams`, `*FlowPage` with the period totals), `Get`, `Create`, `Update`, `Archive`, `Check`, `Publish` (`FlowPublishParams`), `Approve`, `Reject`, `Pause`, `Resume`, `Duplicate`, `Versions`, `GetVersion`, `RestoreVersion`, `AddPeople`, `AddSegment`, `RemovePeople`, `RemoveEveryone`, `Results`, `Performance` (`FlowReportParams`), `AbTests`, `AbTestBreakdown`, `PickAbTestWinner`, `Breakdown` (`ReportPeriod`) and `Export` (CSV text, `FlowExportParams`). Customer IDs go in the body only and are never logged.
+- **Added:** `client.WebsiteMessages`: `List`, `ListPage`, `Get`, `Create`, `Update`, `Archive`, `Versions`, `Checks`, `Publish`, `Approve`, `Pause`, `End`, `Duplicate`, `Reject`, `PickWinner`, `Results` and `AbBreakdown`. `WebsiteMessageListParams.Q` keeps the messages whose name contains the text (sent as the query `q`).
+- **Added:** `WebsiteMessages.Versions` returns `*WebsiteMessageVersionList` (`Data` of `*WebsiteMessageVersion`: `ID`, `MessageID`, `Version`, `Snapshot`, `PublishedBy`, `ApprovedBy`, `CreatedAt`) and `WebsiteMessages.Checks` returns `*WebsiteMessageChecks` (`Ready`, `ApprovalRequired`, `Problems` of `*WebsiteMessageProblem` with `Path`, `Code`, `Message`, `Severity`, `LanguageSummary`).
+- **Added:** `client.DiscountCodeLists` (`List`, `Get`, `Create`, `Update`, `Delete`, `AddCodes`) and `client.CustomerImports` (`ImportRows` with `clikgate.ImportRow` and `clikgate.ImportPayment`, `List`, `Get`).
+- **Added:** the typed models (`Flow`, `FlowListItem`, `FlowCheck`, `FlowVersion`, `FlowPeopleResult`, `FlowResults`, `FlowPerformance`, `FlowAbTests`, `AbTestBreakdown`, `FlowBreakdown`, `WebsiteMessage`, `WebsiteMessageVersion`, `WebsiteMessageChecks`, `WebsiteMessageResults`, `WebsiteMessageAbBreakdown`, `DiscountCodeList`, `DiscountCodeUpload`, `CustomerImport`, …). Counts of people that are 1 to 9 or withheld are `nil` (`*int`, rates `*float64`), with `Hidden` saying why (`HiddenFewerThan10`, `HiddenWithheld`).
+- **Added:** the flow webhook events `flow.entered`, `flow.exited`, `flow.converted`, `flow.step_failed` and `flow.action` (`EventTypeFlow…`; `EventTypes()` now lists 109 types) and the typed accessors `AsFlowEntry`, `AsFlowConversion`, `AsFlowStepFailure` and `AsFlowAction` (`*FlowAction`: what a flow's "Tell your server" step sends; `Details` and `CustomerID` are never logged).
+- **Added:** error code sentinels `ErrFlowsUnavailable`, `ErrWebsiteMessagesUnavailable`, `ErrPublishNotAllowed`, `ErrPlanRequired`, `ErrFlowNotLive`, `ErrFlowNotManual`, `ErrFlowNotPaused`, `ErrLiveFlowLimit`, `ErrNotWaitingForApproval`, `ErrPeopleMissing`, `ErrPeriodInvalid`, `ErrPeriodTooLong`, `ErrTooManyCodes` and `ErrAttributeNotAllowed`.
+- **Changed:** the generated `api` package follows the current public API (flows, website messages, discount code lists, customer imports and the flow webhooks).
+
+## [1.1.0] - 2026-12-18
 
 ### Customers and segments
 

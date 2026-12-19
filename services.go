@@ -48,5 +48,28 @@ type SegmentsService struct{ c *Client }
 // QuestionAnswersService reads the answers to the question blocks of in-app messages (client.QuestionAnswers).
 type QuestionAnswersService struct{ c *Client }
 
+// FlowsService manages flows, the people in them and their reports (client.Flows).
+type FlowsService struct{ c *Client }
+
+// WebsiteMessagesService manages the messages the web script shows on your website (client.WebsiteMessages).
+type WebsiteMessagesService struct{ c *Client }
+
+// DiscountCodeListsService manages the discount code lists flow steps give codes from (client.DiscountCodeLists).
+type DiscountCodeListsService struct{ c *Client }
+
+// CustomerImportsService imports your existing customers and their past payments (client.CustomerImports).
+type CustomerImportsService struct{ c *Client }
+
+// InstallationsService reports push results for app installations and reads uninstall check requests
+// (client.Installations).
+type InstallationsService struct{ c *Client }
+
+// CartsService sends cart events from your server (client.Carts).
+type CartsService struct{ c *Client }
+
+// PushService manages push sent by Clikgate: the sending switch and status, the app's push keys and test sends
+// (client.Push).
+type PushService struct{ c *Client }
+
 // WebhooksService verifies webhooks with the client's clock (client.Webhooks).
 type WebhooksService struct{ c *Client }

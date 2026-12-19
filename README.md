@@ -426,8 +426,13 @@ func clikgateWebhook(w http.ResponseWriter, r *http.Request) {
   `AsGoalEvent()` (`goal.completed`, `goal.reversed`), `AsInstall()` (`install.*`), `AsPayment()` (`payment.*`) and
   `AsConversion()` (`conversion.*`), `AsDeviceChange()` (`person.device_changed`), `AsAlreadyReferred()`
   (`referral.already_referred`: the IDs of the attempt and the `WinningReferralID` and `WinningProgramID` that got
-  the credit), `AsCustomerStatusChange()` (`customer.status_changed`) and `AsSegmentMembership()` (`segment.entered`,
-  `segment.left`). Each returns `nil` for an event of another family, so the same handler can take every event.
+  the credit), `AsCustomerStatusChange()` (`customer.status_changed`), `AsSegmentMembership()` (`segment.entered`,
+  `segment.left`), `AsFlowEntry()` (`flow.entered`, `flow.exited`), `AsFlowConversion()` (`flow.converted`),
+  `AsFlowStepFailure()` (`flow.step_failed`), `AsFlowAction()` (`flow.action`: what a flow's "Tell your server" step
+  sends, with `EventName`, `Details`, `InQuietHours` and `Test`; answer with a 2xx status),
+  `AsUninstallCheckRequest()` (`installation.uninstall_check_requested`, see
+  [Uninstalls reported by your server](#uninstalls-reported-by-your-server)) and `AsPushCredential()`
+  (`app.push_credentials_invalid`, see [Push sent by Clikgate](#push-sent-by-clikgate)). Each returns `nil` for an event of another family, so the same handler can take every event.
   `event.Data` stays the raw payload, and `event.RawJSON()` the whole event as sent.
 - The `EventType…` constants hold every event type as a string (`clikgate.EventTypeReferralQualified` is
   `"referral.qualified"`), and `clikgate.EventTypes()` lists them. `event.Type` stays a plain string, so a type added
@@ -779,6 +784,233 @@ csv, err := client.QuestionAnswers.Export(ctx, "iam_…")
   (`tap_to_reveal_unavailable` for the Reveal block, from the `api` package's in-app message calls);
   `InvalidRequestError` with `private_mode` for `Lookup` in private mode, and `invalid_cursor` for a cursor the API
   can't read.
+
+## Flows, website messages, discount codes and customer imports
+
+**Flows** are journeys people move through (waits, messages, splits, actions); you build their steps in the
+dashboard's flow editor. **Website messages** are the bars, pop-ups, corners and inline messages the web script
+shows on your website. Both need the plan that includes them and are turned on per organisation. Optional fields
+are a pointer to a params struct: `nil` for none.
+
+```go
+// Add your customers to a live flow that starts by hand (your own customer IDs, in the body, never logged).
+result, err := client.Flows.AddPeople(ctx, flowID, []string{user.ID})
+if err == nil {
+	log.Print(result.Accepted, result.Unknown) // Unknown: customer IDs Clikgate doesn't know
+}
+_, err = client.Flows.AddSegment(ctx, flowID, "seg_…")
+_, err = client.Flows.RemovePeople(ctx, flowID, []string{user.ID})
+
+flows := client.Flows.List(&clikgate.FlowListParams{Status: "live"})
+for flows.Next(ctx) {
+	f := flows.Current()
+	log.Print(f.Name, f.PeopleInFlowText) // PeopleInFlow is nil when 1 to 9
+}
+check, err := client.Flows.Check(ctx, flowID, nil)
+flow, err := client.Flows.Publish(ctx, flowID, &clikgate.FlowPublishParams{MovePolicy: clikgate.MovePolicyStay, Note: "Shorter wait"})
+
+results, err := client.Flows.Results(ctx, flowID, &clikgate.FlowReportParams{From: "2026-11-01", To: "2026-11-30"})
+if err == nil && results.Totals.Entered != nil {
+	log.Print(*results.Totals.Entered, results.Totals.ConfirmedRevenueMinor, results.Lift.Verdict)
+}
+byCountry, err := client.Flows.Breakdown(ctx, flowID, clikgate.BreakdownCountry, nil)
+csv, err := client.Flows.Export(ctx, flowID, &clikgate.FlowExportParams{Report: clikgate.FlowReportSteps})
+
+seen, err := client.WebsiteMessages.Results(ctx, messageID, nil)
+bar, err := client.WebsiteMessages.Create(ctx, &clikgate.WebsiteMessageCreateParams{
+	Name:    "Free delivery bar",
+	Format:  clikgate.WebsiteMessageTopBar,
+	Content: map[string]any{"blocks": []any{map[string]any{"type": "text", "text": "Free delivery today"}}},
+	Domains: []string{"shop.example.ng"},
+})
+```
+
+- **Flows** (`client.Flows`): `List` / `ListPage` (`FlowListParams`: `Status`, `Q`, `From`, `To`, `Limit`, the page
+  carries the period totals), `Get`, `Create`, `Update`, `Archive`, `Check`, `Publish`, `Approve`, `Reject`, `Pause`,
+  `Resume`, `Duplicate`, `Versions`, `GetVersion`, `RestoreVersion`, `AddPeople`, `AddSegment`, `RemovePeople`,
+  `RemoveEveryone`, `Results` and `Performance` (`FlowReportParams`), `AbTests` (`ReportPeriod`), `AbTestBreakdown`,
+  `PickAbTestWinner`, `Breakdown` and `Export` (CSV text: `FlowReportResults`, `FlowReportSteps`,
+  `FlowReportAbTests`). `Definition` and `Canvas` are maps, sent and returned as given.
+- **Website messages** (`client.WebsiteMessages`): `List` / `ListPage` (`WebsiteMessageListParams`: `Status`, `Q`,
+  `Limit`), `Get`, `Create`, `Update` (only the fields
+  set; `Extra` for other wire fields, a `nil` value clears one), `Archive`, `Versions` (`*WebsiteMessageVersionList`), `Checks` (`*WebsiteMessageChecks`,
+  `Problems` with `Path`, `Code`, `Message`, `Severity`), `Publish`,
+  `Approve`, `Pause`, `End`, `Duplicate`, `Reject`, `PickWinner`, `Results` and `AbBreakdown`.
+- **Periods** are dates (`YYYY-MM-DD`) in your organisation's time zone, the last 30 days by default. Categories
+  (`Breakdown…` constants: `source`, `campaign`, `partner`, `agent`, `segment`, `platform`, `app_language`,
+  `country`, `has_app`, `paid_before`, `customer_kind`) are sent as given.
+- **Small numbers:** a count of 1 to 9 people is `nil` (a `*int`), and so is a number hidden only so that a small
+  group can't be worked out by subtraction; rates made from them are `nil` too (`*float64`). `Hidden` maps each such
+  field to why (`clikgate.HiddenFewerThan10`, `clikgate.HiddenWithheld`), and the `…Text` fields give the words to show.
+
+**Discount code lists** hold the codes a flow step gives out, each once. **Customer imports** send your existing
+customers and their past payments from your server; the import runs in the background.
+
+```go
+list, err := client.DiscountCodeLists.Create(ctx, &clikgate.DiscountCodeListCreateParams{Name: "December 10% off", LowCodesAlert: clikgate.Int(50)})
+upload, err := client.DiscountCodeLists.AddCodes(ctx, list.ID, codes) // 1 to 10,000 codes, never logged
+if err == nil {
+	log.Print(upload.Added, upload.Duplicates, upload.RefusedByReason["looks_personal"]) // row numbers, never codes
+}
+
+imp, err := client.CustomerImports.ImportRows(ctx, []clikgate.ImportRow{{
+	CustomerID:    user.ID,
+	CustomerSince: clikgate.Time(user.CreatedAt),
+	Attributes:    map[string]any{"plan": "gold"},
+	Payments:      []clikgate.ImportPayment{{AmountMinor: 250000, Currency: "NGN", PaidAt: clikgate.Time(order.PaidAt)}},
+}})
+imp, err = client.CustomerImports.Get(ctx, imp.ID) // Status: queued, running, done, failed or refused
+```
+
+- `DiscountCodeLists`: `List`, `Get`, `Create`, `Update`, `Delete` and `AddCodes`. `CustomerImports`: `ImportRows`
+  (1 to 10,000 rows), `List` (the 20 newest) and `Get`. Attributes follow the Customer Trail rules: no names or
+  contact details (`attribute_not_allowed`).
+- An empty ID, reason, path key, variant or category, and an empty `customerIDs`, `codes` or `rows`, is an
+  `InvalidRequestError` (`invalid_argument`, `Param` the argument) and nothing is sent.
+- Errors (`errors.Is` with the sentinels): `ErrFlowsUnavailable`, `ErrWebsiteMessagesUnavailable`,
+  `ErrPublishNotAllowed` and `ErrPlanRequired` (a `PermissionError`); `ErrFlowNotLive`, `ErrFlowNotManual`,
+  `ErrFlowNotPaused`, `ErrLiveFlowLimit` and `ErrNotWaitingForApproval` (a `ConflictError`); `ErrPeopleMissing`,
+  `ErrPeriodInvalid`, `ErrPeriodTooLong`, `ErrTooManyCodes` and `ErrAttributeNotAllowed` (an `InvalidRequestError`).
+- The SDK never logs customer IDs, discount codes, attributes, payment amounts of imported rows or CSV contents.
+
+## Uninstalls reported by your server
+
+Your server already sends pushes with its own Apple push key and Firebase service account. When Apple or Firebase
+answers that a device is gone, the app was uninstalled: tell Clikgate, and uninstall tracking works without giving
+Clikgate your push keys or device tokens. No method here takes a device token. Store the installation ID next to each
+device token: read it with `clikgate.InstallationFromRequest(r)` on the call where your app registers its push token.
+
+```go
+// After each push your server sends:
+switch clikgate.PushResultFromAPNs(res.StatusCode, body) { // or clikgate.PushResultFromFCM(errorCode)
+case clikgate.PushResultUnregistered:
+	_, err = client.Installations.ReportUninstalled(ctx, installationID, clikgate.ReportPushResultParams{AppID: appID, Provider: "apns"})
+case clikgate.PushResultDelivered:
+	_, err = client.Installations.ReportStillInstalled(ctx, installationID, clikgate.ReportPushResultParams{AppID: appID, Provider: "apns"})
+} // never report PushResultOther: a bad token, a quota or a network problem says nothing about the app
+
+// Many at once (at most 500 items; the SDK never splits a batch):
+res, err := client.Installations.ReportPushResults(ctx, []clikgate.PushResultItem{
+	{AppID: appID, InstallationID: a, Result: clikgate.PushReportUnregistered, Provider: "fcm"},
+	{AppID: appID, InstallationID: b, Result: clikgate.PushReportNoPushToken},
+})
+if err == nil {
+	for _, out := range res.Results {
+		log.Print(out.Index, out.Outcome) // applied, duplicate, stale, unknown_installation or route_off
+	}
+}
+
+// The webhook installation.uninstall_check_requested asks about installations your pushes don't reach:
+if req := event.AsUninstallCheckRequest(); req != nil {
+	for _, inst := range req.Installations {
+		// send your own silent push to inst.InstallationID, then report the answer before req.RespondBy:
+		client.Installations.ReportStillInstalled(ctx, inst.InstallationID, clikgate.ReportPushResultParams{AppID: req.AppID, CheckRequestID: req.ID})
+	}
+}
+check, err := client.Installations.GetCheckRequest(ctx, "ucr_…") // Status, AnsweredCount and each answer
+
+// Turn the routes on or off for one app (only what you set changes), and see what arrived
+_, err = client.Installations.UpdateUninstallTracking(ctx, appID, clikgate.UpdateUninstallTrackingParams{
+	Enabled: clikgate.Bool(true), ServerReports: clikgate.Bool(true), ServerCheckRequests: clikgate.Bool(true),
+	ClikgatePush: clikgate.ClikgatePushOff,
+})
+tracking, err := client.Installations.GetUninstallTracking(ctx, appID) // Routes, LastReportAt, AnswerRate7d
+```
+
+- `ReportUninstalled`, `ReportStillInstalled` and `ReportNoPushToken` (`ReportPushResultParams`: `AppID`,
+  `ObservedAt`, `Provider`, `CheckRequestID`; `ReportNoPushToken` doesn't send `Provider`) send a batch of one and
+  return its `*PushResultOutcome`. `ReportPushResults` takes `[]clikgate.PushResultItem` (`AppID`, `InstallationID`,
+  `Result`, `ObservedAt`, `Provider`, `CheckRequestID`) and returns `*PushResults`, one outcome per item: one bad item
+  never fails the batch. Results and outcomes are plain strings, so a value added later works.
+- `ObservedAt` is when the provider answered (`clikgate.Time(t)` or RFC 3339 text); unset, it is the client clock's
+  now. The API calls a time more than 5 minutes ahead, or before the app was last seen, `stale`.
+- An empty installation ID or app ID is an `InvalidRequestError` (`invalid_argument`, `Param` the argument, `Index`
+  set for an item), no items is `invalid_argument` (`items`) and more than 500 is `too_many_items`
+  (`errors.Is(err, clikgate.ErrTooManyItems)`); nothing is sent. Each call has its own random idempotency key, reused
+  across its retries, and the API applies a report once anyway: the same uninstall again is `duplicate`.
+- `PushResultFromAPNs(status, body)` (`body`: a string, `[]byte`, a parsed map or `nil`) gives `PushResultDelivered`
+  for 200, `PushResultUnregistered` for 410 with the reason `Unregistered`, else `PushResultOther`.
+  `PushResultFromFCM(err)` gives `PushResultDelivered` for `nil` or `""`; `UNREGISTERED`, `NOT_FOUND` (any case) and
+  `messaging/registration-token-not-registered` are `PushResultUnregistered`; a map is the FCM HTTP v1 error body.
+- The key needs the `installs:write` scope. Installation IDs are never logged, and never in the errors the SDK makes.
+
+## Push sent by Clikgate
+
+An app can let Clikgate send its flow push messages. Upload the app's Apple push key (APNs `.p8`) or Firebase service
+account once; the same keys serve Clikgate's uninstall checks, which have their own switch (`ClikgatePush` in
+`UpdateUninstallTracking`). Sending is off until you turn it on; while it is off, a flow's push step can't be
+published. Clikgate stores only the device push token the app's SDK registers, never names, emails or phone numbers.
+
+```go
+// Upload the app's key (it replaces the one stored before; the answer never holds the key)
+cred, err := client.Push.SetAPNsCredentials(ctx, appID, clikgate.APNsCredentialsParams{
+	KeyID: keyID, TeamID: teamID, Topic: "com.shop.app", P8: p8, // Environment: clikgate.APNsEnvironmentSandbox
+})
+cred, err = client.Push.SetFCMCredentials(ctx, appID, clikgate.FCMCredentialsParams{
+	ProjectID: "shop-prod", ServiceAccountJSON: string(serviceAccountFile), // or the parsed file (a map)
+})
+
+// Check the key with one silent push to your own test device, then turn sending on
+res, err := client.Push.TestCredentials(ctx, appID, clikgate.TestPushCredentialsParams{
+	Provider: clikgate.PushProviderFCM, Token: testDeviceToken, // ValidateOnly: clikgate.Bool(true) (Firebase only)
+})
+log.Print(res.Result, res.ProviderReason) // accepted, unregistered, bad_token, auth_error, rate_limited or error
+_, err = client.Push.UpdateSending(ctx, appID, clikgate.UpdatePushSendingParams{ClikgateSends: clikgate.Bool(true)})
+
+status, err := client.Push.GetSendingStatus(ctx, appID) // ClikgateSends, UninstallChecks, Credentials, Last7Days
+list, err := client.Push.ListCredentials(ctx, appID)     // Status untested, valid or invalid; LastError
+err = client.Push.DeleteCredentials(ctx, appID, clikgate.PushProviderAPNs)
+
+// Delivery counts per push step of a flow (StepID narrows it to one step)
+results, err := client.Flows.PushResults(ctx, "flw_…", clikgate.FlowPushResultsParams{})
+
+// The webhook app.push_credentials_invalid: Apple or Firebase refused the stored key
+if cred := event.AsPushCredential(); cred != nil {
+	log.Printf("push key for %s refused: %s", cred.AppID, cred.LastError) // upload a new one
+}
+```
+
+- `UpdateSending` sends only the settings you set; no setting is an `InvalidRequestError` (`invalid_argument`,
+  `settings`). Turning sending on needs a stored key that isn't marked invalid, else `push_credentials_missing`
+  (`errors.Is(err, clikgate.ErrPushCredentialsMissing)`). Turning it off keeps the keys; device tokens are deleted 30
+  days after both switches are off (`TokensDeleteAt`).
+- The API refuses a p8 key it can't read (`ErrInvalidAPNsKey`), an iOS app's topic that isn't its bundle ID
+  (`ErrTopicMismatch`), a service account it can't use (`ErrInvalidServiceAccount`) and `ValidateOnly` for `apns`
+  (`ErrValidateOnlyNotSupported`). An unknown app, flow or provider key is a `NotFoundError`.
+- An empty app ID, flow ID, provider, token, `KeyID`, `TeamID`, `Topic`, `P8`, `ProjectID` or `ServiceAccountJSON` is an
+  `InvalidRequestError` (`invalid_argument`, `Param` the wire name) and nothing is sent. `UpdateSending` and
+  `TestCredentials` send a random idempotency key, reused across their retries; the key uploads and
+  `DeleteCredentials` (PUT and DELETE) send none.
+- `GetSendingStatus` needs the `apps:read` scope, the other `Push` methods `apps:manage`, and `Flows.PushResults`
+  `flows:read`. The p8 key, the service account and device tokens are never logged and never in the errors the SDK
+  makes.
+
+## Cart events from your server
+
+When people add to cart on your app or website, your server can send the cart events itself. They go to the same
+place as the website's cart events (the Customer Trail, the customer's cart and the flows that start on cart events).
+Cart events are never goals, never charged and never on a meter.
+
+```go
+res, err := client.Carts.ReportEvents(ctx, clikgate.ReportCartEventsParams{
+	CustomerID: user.ID, // or ClickID when there is no customer ID (private mode refuses CustomerID)
+	Events: []clikgate.CartEvent{{
+		EventID: eventID, Type: clikgate.CartEventAddToCart, ProductID: "sku_123",
+		Quantity: clikgate.Int(2), UnitAmountMinor: clikgate.Int64(450000), Currency: "NGN",
+	}},
+})
+if err == nil {
+	log.Print(res.Accepted, res.Duplicates, res.Dropped, res.NotStored) // NotStored: "" or why nothing was stored
+}
+```
+
+- Types: `add_to_cart`, `remove_from_cart`, `cart_viewed`, `checkout_started` (`CartEvent…` constants). `ProductID`
+  is needed for `add_to_cart` and `remove_from_cart`. `EventID` is your own ID (8 to 64 letters, digits, `-` or `_`):
+  an event sent again is applied once. `OccurredAt` unset is the client clock's now; events older than 7 days are
+  dropped.
+- `Consent` is the four-purpose consent object, as on goals. At most 50 events; no events is an
+  `InvalidRequestError` (`invalid_argument`, `events`) and nothing is sent; the API checks the rest (`422`).
+- The key needs the `conversions:write` scope. Customer IDs are never logged.
 
 ## Errors
 

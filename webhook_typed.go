@@ -161,3 +161,66 @@ func (m *WebhookEvent) AsCustomerStatusChange() *CustomerStatusChange {
 func (m *WebhookEvent) AsSegmentMembership() *SegmentMembership {
 	return eventObject[SegmentMembership](m, m != nil && m.isOneOf(EventTypeSegmentEntered, EventTypeSegmentLeft))
 }
+
+// AsFlowEntry is the entry in a flow.entered or flow.exited event; nil for any other event type. The fields of the
+// other type are empty (ExitReason on flow.entered).
+//
+//	if entry := event.AsFlowEntry(); entry != nil {
+//		fmt.Println(entry.FlowID, entry.CustomerID, entry.ExitReason)
+//	}
+func (m *WebhookEvent) AsFlowEntry() *FlowEntry {
+	return eventObject[FlowEntry](m, m != nil && m.isOneOf(EventTypeFlowEntered, EventTypeFlowExited))
+}
+
+// AsFlowConversion is the conversion credited to a flow in a flow.converted event; nil for any other event type.
+//
+//	if conversion := event.AsFlowConversion(); conversion != nil {
+//		fmt.Println(conversion.FlowID, conversion.AmountMinor, conversion.Currency)
+//	}
+func (m *WebhookEvent) AsFlowConversion() *FlowConversion {
+	return eventObject[FlowConversion](m, m != nil && m.Type == EventTypeFlowConverted)
+}
+
+// AsFlowStepFailure is the failed step in a flow.step_failed event; nil for any other event type.
+//
+//	if failure := event.AsFlowStepFailure(); failure != nil {
+//		fmt.Println(failure.StepID, failure.Reason, failure.Attempts)
+//	}
+func (m *WebhookEvent) AsFlowStepFailure() *FlowStepFailure {
+	return eventObject[FlowStepFailure](m, m != nil && m.Type == EventTypeFlowStepFailed)
+}
+
+// AsFlowAction is what a flow's "Tell your server" step sends, in a flow.action event; nil for any other event
+// type. Answer with a 2xx status; the flow retries other answers, then sends flow.step_failed. Don't log Details or
+// CustomerID.
+//
+//	if action := event.AsFlowAction(); action != nil {
+//		fmt.Println(action.EventName, action.FlowID, action.StepID)
+//	}
+func (m *WebhookEvent) AsFlowAction() *FlowAction {
+	return eventObject[FlowAction](m, m != nil && m.Type == EventTypeFlowAction)
+}
+
+// AsUninstallCheckRequest is the request in an installation.uninstall_check_requested event; nil for any other
+// event type. Send your own silent push to each installation and report every answer with the request's ID as
+// CheckRequestID before RespondBy. The event carries installation IDs only, never device tokens or customer IDs.
+//
+//	if req := event.AsUninstallCheckRequest(); req != nil {
+//		for _, inst := range req.Installations {
+//			// push, then ReportUninstalled / ReportStillInstalled / ReportNoPushToken with CheckRequestID: req.ID
+//		}
+//	}
+func (m *WebhookEvent) AsUninstallCheckRequest() *UninstallCheckRequest {
+	return eventObject[UninstallCheckRequest](m, m != nil && m.Type == EventTypeInstallationUninstallCheckRequested)
+}
+
+// AsPushCredential is the app's push key in an app.push_credentials_invalid event (Apple or Firebase refused it:
+// Status invalid, LastError set); nil for any other event type. The event's provider_reason and http_status stay
+// in Data. Upload a new key with SetAPNsCredentials or SetFCMCredentials. It never holds the key.
+//
+//	if cred := event.AsPushCredential(); cred != nil {
+//		log.Printf("push key for %s refused: %s", cred.AppID, cred.LastError)
+//	}
+func (m *WebhookEvent) AsPushCredential() *PushCredential {
+	return eventObject[PushCredential](m, m != nil && m.Type == EventTypeAppPushCredentialsInvalid)
+}
