@@ -431,8 +431,9 @@ func clikgateWebhook(w http.ResponseWriter, r *http.Request) {
   `AsFlowStepFailure()` (`flow.step_failed`), `AsFlowAction()` (`flow.action`: what a flow's "Tell your server" step
   sends, with `EventName`, `Details`, `InQuietHours` and `Test`; answer with a 2xx status),
   `AsUninstallCheckRequest()` (`installation.uninstall_check_requested`, see
-  [Uninstalls reported by your server](#uninstalls-reported-by-your-server)) and `AsPushCredential()`
-  (`app.push_credentials_invalid`, see [Push sent by Clikgate](#push-sent-by-clikgate)). Each returns `nil` for an event of another family, so the same handler can take every event.
+  [Uninstalls reported by your server](#uninstalls-reported-by-your-server)), `AsPushCredential()`
+  (`app.push_credentials_invalid`, see [Push sent by Clikgate](#push-sent-by-clikgate)) and `AsSendRequestFailure()`
+  (`send_request.failed`: a message for your own server that wasn't sent, and why). Each returns `nil` for an event of another family, so the same handler can take every event.
   `event.Data` stays the raw payload, and `event.RawJSON()` the whole event as sent.
 - The `EventType…` constants hold every event type as a string (`clikgate.EventTypeReferralQualified` is
   `"referral.qualified"`), and `clikgate.EventTypes()` lists them. `event.Type` stays a plain string, so a type added
@@ -505,6 +506,130 @@ The notice names your organisation: the one you pass (`Revoke(ctx, "live", "org_
 - Set-up problems are `ConfigurationError`s from `clikgate.New`, never later: `signing_key_invalid`, `signing_key_wrong_slot`, `signing_key_not_listed`, `signing_rules_invalid`, `signing_approval_not_set_up`, `signing_request_key_invalid`, `signing_allowed_ips_invalid`, `signing_vault_unavailable`. A message never contains a key.
 - Rules catch harmful links, actions, requests for secrets and contact details. A misleading message that breaks no rule can still be signed: turn on `mode: approval` so a person on your team sees every message before your server signs it.
 
+## Messages your server sends
+
+A flow's email and SMS steps ask **your own server** to send, through your own provider. Clikgate says who (your customer ID), what (the content) and when; this SDK fills your variables here, finds the address here, calls your send function and answers with a fixed word. Addresses, phone numbers, names and filled values never go to Clikgate. The API key needs the scope `messages:send`; a test key gets Test messages only.
+
+**Push** can go two ways. Clikgate sends it, with the Apple and Firebase keys you upload (`client.Push`); or your own server does, with a send function for `ChannelPush` like the ones below. Choose the second when you don't want Clikgate to hold your push keys.
+
+```go
+m := client.Messages
+
+// The variables your team can use: names only, never a value
+err := m.SetVariables([]clikgate.MessageVariable{{Name: "first_name", Description: "The customer's first name"}})
+if err != nil {
+	log.Fatal(err)
+}
+m.OnValues(func(ctx context.Context, r clikgate.ValuesRequest) (map[string]any, error) { // r.CustomerID, r.Needed, r.Channel
+	user, err := db.User(ctx, r.CustomerID)
+	if err != nil {
+		return nil, err
+	}
+	return map[string]any{"first_name": user.FirstName, "unsubscribe_url": stopLink(user)}, nil
+})
+m.OnContact(func(ctx context.Context, r clikgate.ContactRequest) (any, error) {
+	return db.Email(ctx, r.CustomerID) // message.Contact in your send function; "" or nil: the message is skipped
+})
+err = m.OnSend(clikgate.ChannelEmail, func(ctx context.Context, message *clikgate.Message) (clikgate.SendOutcome, error) {
+	email := message.Email // filled; the values in HTML are escaped
+	status, err := mailer.Send(ctx, message.Contact.(string), email.Subject, email.HTML, email.Headers, message.ID)
+	switch {
+	case err != nil:
+		return clikgate.SendOutcome{}, err // "failed": the provider may have taken it, so it is never sent twice
+	case status == 429:
+		return clikgate.OutcomeRetry(clikgate.OutcomeRateLimited, 2*time.Minute), nil
+	case status >= 400:
+		return clikgate.OutcomeFailed(clikgate.OutcomeProviderRejected), nil
+	}
+	return clikgate.OutcomeAccepted(), nil
+})
+if err != nil {
+	log.Fatal(err)
+}
+
+if err := m.Connect(); err != nil { // asks Clikgate for messages; no route, no open port
+	log.Fatal(err)
+}
+```
+
+- **`Connect()`** returns at once and works on its own goroutine, on as many servers as you like: each message goes to one of them. Up to 5 messages are handled at the same time (`Concurrency`), and a slow one holds up nothing else, message signing included. `client.Close(ctx)` stops asking at once and waits, as long as `ctx` allows, until the messages in hand are sent and answered. Give it the time your provider needs.
+- **What your send function returns:** `OutcomeAccepted()` (or the zero `SendOutcome`), `OutcomeSkipped(code)` (`OutcomeCustomerNotFound`, `OutcomeNoContact`, `OutcomeOptedOut`), `OutcomeFailed(code)` (`OutcomeProviderRejected`, `OutcomeNotConfigured`, …) or `OutcomeRetry(code, after)` (`OutcomeRateLimited`, `OutcomeProviderUnavailable`; `after` 0 lets Clikgate choose). **Return `OutcomeRetry` only when it is certain that nothing was sent.** An error, a panic, or taking longer than `SendTimeout` is `failed` and never sent again: the provider may have taken the message. An outcome you name, `OutcomeAccepted()` too, counts even next to an error, so return `clikgate.SendOutcome{}, err`.
+- **`ctx`** ends after `SendTimeout` (`ValuesTimeout` in `OnValues`, 10 seconds in `OnContact`): pass it to what you call. Go can't stop a function that ignores it. One that goes on is left behind and what it returns is not used; with 50 of them still running, the connection takes no new messages until some end.
+- `Message` has `ID` (the same for every try of one message: use it as your provider's idempotency key), `CustomerID`, `Contact`, `FlowID`, `StepID`, `Purpose`, `Livemode`, `ExpiresAt` and the channel's content: `Email` (`Subject`, `FromName`, `HTML`, `Text`, `ProviderTemplateID`, `TemplateData`, `Headers` with `List-Unsubscribe`), `SMS` (`Text`) or `Push` (`Title`, `Body`, `ImageURL`, `DeepLink`, `AppID`). A field that isn't given is `""`. Printed or logged, a message shows its ID and channel only.
+- **Values** are texts and whole numbers: a `string`, an integer, a `json.Number`, a `*big.Int`, a type made from one of them, or a pointer to one. A `float64`, a `bool` or a `time.Time` counts as missing: write it as text yourself. `template.HTML` is escaped like any other text. A missing value, one longer than 1,000 characters and one that holds a link (`https://…`, but also a bare `shop.com` or `192.0.2.7`) take the fallback your team wrote; without one the message is skipped. So do values that make a link together, or with the text next to them. In HTML, put a text between tags or in a quoted `alt` or `title`: anywhere else it counts as missing, and so does a value in a comment that could end it. `unsubscribe_url` is an `https` address of your own.
+
+**Provider connectors** are ready-made send functions, so you don't write the call to your provider yourself. They are in the package `github.com/clikgate/clikgate-go/connectors`:
+
+```go
+send, err := connectors.SendGrid(connectors.SendGridOptions{
+	APIKey:    clikgate.SecretText(os.Getenv("SENDGRID_API_KEY")),
+	FromEmail: "hello@shop.example",
+	FromName:  "Shop",
+})
+if err != nil {
+	log.Fatal(err) // a wrong option: found here, not with the first message
+}
+err = client.Messages.OnSend(clikgate.ChannelEmail, send)
+```
+
+| Channel | Connector | Options (`?`: can be left out) |
+|---|---|---|
+| Email | all four | `FromEmail`, `FromName?`, `ReplyTo?` |
+| | `SendGrid` | `APIKey`, `Region?` (`"eu"`) |
+| | `Brevo` | `APIKey` |
+| | `SES` | `Region`, `Credentials?` or `CredentialsFunc?` (default: those of the place your server runs in), `ConfigurationSet?` |
+| | `SMTP` | `Host`, `Port?`, `Security?` (`"starttls"`, `"tls"`, `"none"`), `Username?`, `Password?` |
+| SMS | `Termii` | `APIKey`, `Sender`, `BaseURL` (from your Termii dashboard), `Channel?` (`"dnd"`) |
+| | `Infobip` | `APIKey`, `Sender`, `BaseURL` |
+| | `AfricasTalking` | `APIKey`, `Username`, `Sender?` |
+| | `Twilio` | `AccountSID`, `AuthToken` (or `APIKey` and `APIKeySecret`), `Sender` or `MessagingServiceSID` |
+| Push | `FCM` | `ServiceAccount` (the JSON file's text), `OnInvalidToken?` |
+| | `APNs` | `KeyID`, `TeamID`, `P8`, `Topic`, `Environment?` (`"sandbox"`), `OnInvalidToken?` |
+
+- They need `OnContact`: one email address, one phone number **with its country code**, or one device token (or a `[]string` of up to 20).
+- Each takes `Timeout` (10 seconds, at most 15). Wrong options are a `ConfigurationError` (`invalid_option`, `Param` the option) when the connector is made. Keys and passwords are a `clikgate.Secret`, which never prints.
+- A message is handed over once. `retry` is only answered when it is certain that nothing was sent; a connection lost after that is `failed`, so nobody gets a message twice.
+- When a message isn't accepted, your log has one warning with the provider's status and code (`twilio: 400 21610`), never its text: that often repeats the recipient.
+- `FCM` and `APNs` are for push from your own server: the push keys stay with you. Your app finds the link to open in the data field `deep_link`, and the message's ID in `clikgate_message_id`. `OnInvalidToken` is called when a token is gone for good: delete it.
+- Delivery news: point your provider's webhook at your own server and call `ReportDelivery`. SendGrid and SES return the message's ID as `clikgate_message_id`, Brevo as `X-Mailin-custom`, Infobip as `messageId`.
+- A connector is a plain `SendFunc`, so you can wrap it: call one for Nigerian numbers and another for the rest. Writing your own with `net/http`? Set `request.GetBody = nil` on a request with an `Idempotency-Key` header, or Go may send it again by itself on a new connection.
+
+**Serverless backends** use the webhook route instead. Add a webhook endpoint for `send_request.created` only, and put its secret in `CLIKGATE_WEBHOOK_SECRET` (or pass it: `Handler(secret)`, or two during a rotation). Call `client.Messages.Declare(ctx)` once per deployment. Clikgate waits 10 seconds for the answer. The handler reads the raw body itself, so mount it before anything that reads the body:
+
+```go
+http.Handle("POST /clikgate/messages", client.Messages.Handler())
+```
+
+If that endpoint gets other events too, verify them yourself and pass these on: `client.Messages.HandleEvent(r.Context(), event).ServeHTTP(w, r)`. Never give it an event you didn't verify.
+
+**Opt-outs and delivery news:**
+
+```go
+err := client.Messages.OptOut(ctx, user.ID, clikgate.ChannelEmail, clikgate.OptOutParams{}) // your unsubscribe page, a "STOP" text; OptIn undoes it
+status, err := client.Messages.GetOptOuts(ctx, user.ID)                                     // status.Email, status.SMS, status.Push
+result, err := client.Messages.ReportOptOuts(ctx, []clikgate.OptOutItem{                    // up to 500; result.Accepted, result.Rejected
+	{CustomerID: user.ID, Channel: clikgate.ChannelSMS, At: clikgate.Time(stoppedAt)},
+})
+result, err = client.Messages.ReportDelivery(ctx, []clikgate.DeliveryReport{{ID: messageID, Status: clikgate.DeliveryDelivered}}) // up to 500
+// DeliverySent, DeliveryDelivered, DeliveryOpened, DeliveryClicked, DeliveryBounced, DeliveryFailed, DeliveryUnsubscribed
+```
+
+**`Fill`** is what messages are filled with, for your own use:
+
+```go
+html, err := client.Messages.Fill("<p>Hi {{first_name}}</p>", map[string]any{"first_name": "Ada"}, clikgate.FillOptions{Format: clikgate.FormatHTML})
+```
+
+`Format` is required: `FormatHTML` escapes the values; `FormatText` and `FormatLine` (a subject) don't, so never put their result into HTML. Names without a value or a fallback are a `MissingVariablesError` (`errors.Is(err, clikgate.ErrMissingVariables)`, with `Names`).
+
+Options, all in `clikgate.WithMessages(clikgate.MessagesOptions{…})`: `VariableStyle` (`StyleDoubleBraces` `{{name}}`, `StyleBraces` `{name}`, `StyleStarPipes` `*|name|*` or `StylePercents` `%name%`: how variables are written in what your server gets; default `StyleDoubleBraces`), `ValuesTimeout` (2 s), `SendTimeout` (60 s) and `Concurrency` (5).
+
+- With [message signing](#message-signing) on, its rules also look at what is to be sent: content that asks for a PIN, password or OTP, or that leads to a web address that isn't one of your `web.domains` or `web.link_domains` (or a Clikgate link), is not sent (`content_refused`, `link_not_allowed`).
+- The `send_request.failed` webhook says which message wasn't sent, and why (`event.AsSendRequestFailure()`). It isn't tried again.
+- A webhook delivery that comes twice, to one server or to two, is one message: Clikgate lets one attempt start it.
+- The SDK never logs customer IDs, contacts, values or content, and it logs an error of your functions by its type only.
+- Examples: [your own send function](https://github.com/clikgate/clikgate-sdks/blob/main/server/go/examples/messages/sms/main.go), [provider connectors](https://github.com/clikgate/clikgate-sdks/blob/main/server/go/examples/messages/connectors/main.go) and [SMTP](https://github.com/clikgate/clikgate-sdks/blob/main/server/go/examples/messages/smtp/mail.go), with an unsubscribe page.
+
 ## Serverless
 
 Go has no exit hooks, so nothing sends the queue for you when a function returns or a process stops. In a serverless function (AWS Lambda, Google Cloud Functions, Cloud Run with CPU only during requests), make the client once, outside the handler, and either:
@@ -526,7 +651,7 @@ func handle(ctx context.Context, order Order) error {
 }
 ```
 
-In a long-running server, call `client.Close(ctx)` when it stops (see the end-to-end example: `signal.NotifyContext`, then `server.Shutdown`, then `client.Close`). `Close` sends what is queued and stops the signing connection at the same time, within the one deadline of `ctx`: a signing request already in hand still gets its answer sent, and a slow approval callback of yours can't hold the queued goals back. Goals it couldn't send go to `OnError`, never dropped silently.
+In a long-running server, call `client.Close(ctx)` when it stops (see the end-to-end example: `signal.NotifyContext`, then `server.Shutdown`, then `client.Close`). `Close` sends what is queued and stops the signing and the messages connection at the same time, within the one deadline of `ctx`: a signing request already in hand still gets its answer sent, a message in hand is still sent and its result reported, and a slow approval callback of yours can't hold the queued goals back. Goals it couldn't send go to `OnError`, never dropped silently.
 
 ## Private mode
 
@@ -574,6 +699,7 @@ ada, err := client.API.Analytics.AnalyticsSummary(ctx, &api.AnalyticsSummaryPara
 - A locked link fails with a `LinkLockedError` (`errors.Is(err, clikgate.ErrLinkLocked)`, and also `ErrConflict`).
 - `Links.Create` and `Links.Update` take `clikgate.Params` with the API's field names; in an update, a `nil` value is sent as JSON null and clears that field. `Link` has every field of the API's link, and `RawJSON()` keeps fields added later.
 - `Links.Archive(ctx, id)`, `Pause`, `Resume`, `Get` and `GetByReference(ctx, "order-1001")` return the link; `Links.QR(ctx, id, clikgate.QROptions{Format: "png"})` returns the image.
+- `Clicks.Get(ctx, clickID)` returns one click: the click's time, link, campaign, country and device type, and whether it looks like a bot.
 
 ## Referrals
 
@@ -697,8 +823,8 @@ err = client.Segments.Delete(ctx, segment.ID)
   characters), numbers or true/false. The API refuses (`InvalidRequestError`, code `attribute_not_allowed`) values
   that look like an email address, a phone number, a BVN or NIN, a card or bank account number, and names such as
   `name`, `first_name`, `email`, `phone`, `address`, `bvn` or `dob`. Never store names or contact details.
-- `segment.Size` is `nil` when fewer than 10 customers are in it (`SizeText` says "Fewer than 10");
-  `MembersPage(...).Total` is the exact number.
+- `segment.Size` (an `*int64`) is always the exact number, 0 to 9 too (`SizeText` says it in words: "3 customers
+  now"); `MembersPage(...).Total` is exact as well.
 - Webhooks: `event.AsCustomerStatusChange()` (`customer.status_changed`) and `event.AsSegmentMembership()`
   (`segment.entered`, `segment.left`) give the customer ID, the status or segment ID and the time. `CustomerID` is
   `""` once the customer was deleted.
@@ -745,8 +871,8 @@ if err == nil {
   `errors.Is`: `ErrInvalidTag`, `ErrTagNotAllowed`, `ErrNoTags`, `ErrTooManyTags`, `ErrInvalidColumns`,
   `ErrManualGroupRules`, `ErrNotAManualGroup`; question answers add `ErrQuestionBlocksUnavailable`,
   `ErrTapToRevealUnavailable` and `ErrInvalidCursor`.
-- `summary.Last7Days.Joined` (and `Left`, and `Last30Days`) read 0 with `JoinedFewerThan10` (or `LeftFewerThan10`)
-  set when 1 to 9 customers joined or left ("Fewer than 10").
+- `summary.Last7Days.Joined` (and `Left`, and `Last30Days`) are always the exact numbers. `JoinedFewerThan10`
+  and `LeftFewerThan10` stay so existing code compiles; they are false.
 
 ## Question answers
 
@@ -839,6 +965,9 @@ bar, err := client.WebsiteMessages.Create(ctx, &clikgate.WebsiteMessageCreatePar
 - **Periods** are dates (`YYYY-MM-DD`) in your organisation's time zone, the last 30 days by default. Categories
   (`Breakdown…` constants: `source`, `campaign`, `partner`, `agent`, `segment`, `platform`, `app_language`,
   `country`, `has_app`, `paid_before`, `customer_kind`) are sent as given.
+- **One version of a flow:** `VersionID` (`flv_…`) in the options of `Results`, `Performance`, `Export`, `AbTestsWithOptions`,
+  `BreakdownWithOptions` and `AbTestBreakdownWithOptions`, e.g.
+  `client.Flows.AbTestsWithOptions(ctx, flowID, &clikgate.FlowReportParams{VersionID: versionID})`. The default is every version.
 - **Small numbers:** a count of 1 to 9 people is `nil` (a `*int`), and so is a number hidden only so that a small
   group can't be worked out by subtraction; rates made from them are `nil` too (`*float64`). `Hidden` maps each such
   field to why (`clikgate.HiddenFewerThan10`, `clikgate.HiddenWithheld`), and the `…Text` fields give the words to show.
@@ -936,6 +1065,8 @@ tracking, err := client.Installations.GetUninstallTracking(ctx, appID) // Routes
 
 ## Push sent by Clikgate
 
+This is one of two ways to send push. When you don't want Clikgate to hold your push keys, your own server sends it: see [Messages your server sends](#messages-your-server-sends).
+
 An app can let Clikgate send its flow push messages. Upload the app's Apple push key (APNs `.p8`) or Firebase service
 account once; the same keys serve Clikgate's uninstall checks, which have their own switch (`ClikgatePush` in
 `UpdateUninstallTracking`). Sending is off until you turn it on; while it is off, a flow's push step can't be
@@ -1014,7 +1145,7 @@ if err == nil {
 
 ## Errors
 
-Every error from a Clikgate call is a `*clikgate.Error`, with `Kind`, `Code`, `Message`, `HTTPStatus` (0 when no answer was involved), `RequestID`, `Param`, `Type`, `RetryAfter`, `Field`, `Index` and `Raw`. Read it with `errors.As`, and test the class with `errors.Is` and the `Err…` sentinels:
+Every error from a Clikgate call is a `*clikgate.Error`, with `Kind`, `Code`, `Message`, `HTTPStatus` (0 when no answer was involved), `RequestID`, `Param`, `Type`, `RetryAfter`, `Field`, `Index`, `Names` and `Raw`. Read it with `errors.As`, and test the class with `errors.Is` and the `Err…` sentinels:
 
 ```go
 _, err := client.Links.Update(ctx, "lnk_…", clikgate.Params{"destination_url": "https://example.com/summer"})
@@ -1044,7 +1175,8 @@ case errors.As(err, &e):
 | `ServerError` / `ErrServer` | 5xx |
 | `NetworkError` / `ErrNetwork`, `TimeoutError` / `ErrTimeout` | the connection failed, or timed out; `errors.Is(err, context.Canceled)` and `context.DeadlineExceeded` work too |
 | `SignatureVerificationError` / `ErrSignatureVerification` | webhook verification failed |
-| `ConfigurationError` / `ErrConfiguration` | returned by `clikgate.New` |
+| `ConfigurationError` / `ErrConfiguration` | returned by `clikgate.New`; also by `Messages.Connect` without a send function (`ErrNoSender`) |
+| `MissingVariablesError` / `ErrMissingVariables` | `Messages.Fill`: `Names` have no value and no fallback |
 | `ClikgateServerOnlyError` / `ErrServerOnly` | an identity token made in a browser or phone build |
 
 Every one is also `ErrClikgate`. The message never contains an API key, a secret, a request body, a value, a customer ID or a click ID.
@@ -1080,11 +1212,12 @@ Pass any number to `clikgate.New`. A wrong option is a `ConfigurationError` from
 | `WithClickIDParam(name)` | from config, else `cgid` |
 | `WithLogger(l)` | `slog.Default()`, warnings and above (your own `*slog.Logger` is used as it is) |
 | `WithOnError(f)` | none (background failures are logged) |
-| `WithHTTPClient(c)` | built-in (your own `*http.Client` for mTLS, a bank network's proxy or tracing; redirects stay off; its `Timeout` applies to every call except the signing connection's 25-second long poll, which has its own 35-second deadline; a transport `ResponseHeaderTimeout` under 35 s does cut that poll, so keep it above 35 s or unset when signing is on) |
+| `WithHTTPClient(c)` | built-in (your own `*http.Client` for mTLS, a bank network's proxy or tracing; redirects stay off; its `Timeout` applies to every call except the 25-second long poll of the signing and the messages connection, which has its own 35-second deadline; a transport `ResponseHeaderTimeout` under 35 s does cut that poll, so keep it above 35 s or unset when signing is on or your server sends messages) |
 | `WithProxy(url)` / `WithoutProxy()` | `HTTPS_PROXY` / `HTTP_PROXY` / `NO_PROXY` |
 | `WithBatchSize(n)` / `WithFlushInterval(d)` / `WithMaxQueueSize(n)` | 100 / 1 s / 10,000 (the queue is in memory: a bigger queue means more goals are at risk if the server crashes before they're sent; `Close` sends them on a normal stop) |
 | `WithIdentitySecret(s)` / `WithIdentitySecrets(byApp)` | `CLIKGATE_IDENTITY_SECRET` / `CLIKGATE_IDENTITY_SECRETS` |
 | `WithSigning(opts)` | from the `CLIKGATE_SIGNING_*` variables (off without keys) |
+| `WithMessages(opts)` | `{{ }}`, 2 s for values, 60 s for a send, 5 at a time (see [Messages your server sends](#messages-your-server-sends)) |
 | `WithClock(c)` / `WithRandom(f)` | the real clock / `math/rand` (for tests) |
 
 There are no shutdown hooks: call `client.Close(ctx)` when your program stops (see [Serverless](#serverless)).
