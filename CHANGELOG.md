@@ -3,6 +3,22 @@
 All notable changes to this module. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the module uses [semantic versioning](https://semver.org/). Breaking changes come only in a new major version, and each change is listed here. Go versions are dropped only after the Go project stops supporting them.
 
 
+## [Unreleased]
+
+## [1.7.0] - 2027-01-01
+
+### Added
+
+- Add `client.ReferralCodes` to create, list, get, update, disable, enable, check and suggest custom referral codes, with typed models and error sentinels. Use `ClearValidFrom`, `ClearValidUntil`, `ClearMaxUses` or `ClearLabel` to clear a field on update.
+- Add owner constructors such as `ReferralCodeOwnerCustomer` and `ReferralCodeOwnerPartner`. Customer IDs and display names are never printed or logged.
+- Add `Message.Push.Rich` and `RichPushData(message)` for sending rich pushes from your own server.
+- Add the Clikgate Signing Service (`cmd/clikgate-signing-service`): one program for Linux, macOS and Windows (amd64 and arm64), plus a container image. It connects out with your server API key and opens no port. Commands: `run`, `check`, `rules-example` and `version`. Releases include `SHA256SUMS`, and builds are reproducible.
+
+### Changed
+
+- The `FCM` and `APNs` connectors send a rich push when `Message.Push.Rich` is set, and fall back to the plain alert on Android devices that can't show it. Plain pushes are unchanged.
+- The Signing Service identifies itself as `clikgate-signing-service-go/<version>`; the SDK still sends `clikgate-go/<version>`.
+
 ## [1.6.0] - 2026-12-29
 
 ### Analytics

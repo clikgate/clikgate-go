@@ -465,6 +465,8 @@ client, err := clikgate.New()
 client, err = clikgate.New(clikgate.WithSigning(signing.Options{Rules: "./clikgate-signing.yaml"}))
 ```
 
+**No Go backend to put it in?** The [Clikgate Signing Service](cmd/clikgate-signing-service) is this signing code as one downloadable program that only connects out.
+
 **Serverless backends** (no long-lived process) use the signing route instead: Clikgate calls it with the request key shown once in Settings › Signing (`CLIKGATE_SIGNING_REQUEST_KEY`, `cgrk_…`), and requests without that key's signature are refused. The handler reads the raw body itself, so mount it before anything that reads the body.
 
 ```go
@@ -594,6 +596,27 @@ err = client.Messages.OnSend(clikgate.ChannelEmail, send)
 - `FCM` and `APNs` are for push from your own server: the push keys stay with you. Your app finds the link to open in the data field `deep_link`, and the message's ID in `clikgate_message_id`. `OnInvalidToken` is called when a token is gone for good: delete it.
 - Delivery news: point your provider's webhook at your own server and call `ReportDelivery`. SendGrid and SES return the message's ID as `clikgate_message_id`, Brevo as `X-Mailin-custom`, Infobip as `messageId`.
 - A connector is a plain `SendFunc`, so you can wrap it: call one for Nigerian numbers and another for the rest. Writing your own with `net/http`? Set `request.GetBody = nil` on a request with an `Idempotency-Key` header, or Go may send it again by itself on a new connection.
+
+**Rich push.** When a flow's push step uses a rich push design (a countdown, a big picture, a progress bar, a carousel, buttons), `message.Push.Rich` holds the design's IDs and the values your server filled for it; it is nil for a plain push. `FCM` and `APNs` send it as a rich push by themselves: Android gets a data message for the app's rich push add-on when every Android device of the person can draw it (else the plain alert), and an iPhone gets the alert with the add-on's keys. With a send function of your own, `clikgate.RichPushData(message)` gives what the push carries:
+
+```go
+err = client.Messages.OnSend(clikgate.ChannelPush, func(ctx context.Context, message *clikgate.Message) (clikgate.SendOutcome, error) {
+	data := map[string]string{"clikgate_message_id": message.ID}
+	if rich := clikgate.RichPushData(message); rich != nil { // nil for a plain push
+		for key, value := range rich.Data { // the add-on's fields; send Android a data message only when rich.DataOnly
+			data[key] = value
+		}
+		// APNs: add rich.APNsAps to "aps", put rich.APNsCG in "cg", apns-collapse-id rich.CollapseID
+	}
+	if err := myPushService.Send(ctx, message.Contact, message.Push.Title, message.Push.Body, data); err != nil {
+		return clikgate.SendOutcome{}, err
+	}
+	return clikgate.OutcomeAccepted(), nil
+})
+```
+
+`message.Push.Title` and `Body` stay the plain push, which every phone without the add-on shows. The values are the person's own: don't log them.
+
 
 **Serverless backends** use the webhook route instead. Add a webhook endpoint for `send_request.created` only, and put its secret in `CLIKGATE_WEBHOOK_SECRET` (or pass it: `Handler(secret)`, or two during a rotation). Call `client.Messages.Declare(ctx)` once per deployment. Clikgate waits 10 seconds for the answer. The handler reads the raw body itself, so mount it before anything that reads the body:
 
@@ -760,6 +783,68 @@ _, err = client.Referrals.MakeDefaultProgram(ctx, programID, "") // an app ID fo
 - Reward sides keep `AmountMinor` (minor units) and gain `Amount`, the same value in normal units as a decimal string
   with the currency's digits (`50000` NGN is `"500.00"`, `1500` JPY is `"1500"`). Clikgate never pays rewards.
 - `ImportReferrers` sends 1000 rows per request and returns one job per request.
+
+### Custom referral codes
+
+Codes you make by hand inside a referral programme: for a person (by your customer ID), a partner (a creator or
+agent) or a campaign with no person (radio, events, posters). Each has its own short link and QR code, optional
+dates, a use limit, platforms and countries. Custom referral codes must be turned on for your organisation.
+
+```go
+check, err := client.ReferralCodes.Check(ctx, "LAGOSFAIR") // nothing is made
+if err == nil && !check.Available {
+	log.Print(check.Reason, check.Suggestions) // taken or invalid, and 3 free codes
+}
+
+code, err := client.ReferralCodes.Create(ctx, clikgate.ReferralCodeCreateParams{
+	ProgramID:  programID,
+	Owner:      clikgate.ReferralCodeOwnerCustomer(user.ID, user.FirstName),
+	Code:       "LAGOSFAIR", // or Generate: true for an 8-character code
+	ValidUntil: clikgate.Time(fairEnds),
+	MaxUses:    clikgate.Int(500),
+	Platforms:  []string{"ios", "android"},
+	Countries:  []string{"NG"},
+})
+if err == nil {
+	log.Print(code.Code, code.URL, code.QRPath)
+}
+
+radio, err := client.ReferralCodes.Create(ctx, clikgate.ReferralCodeCreateParams{ProgramID: programID,
+	Owner: clikgate.ReferralCodeOwnerCampaign("Radio Lagos"), Generate: true})
+
+_, err = client.ReferralCodes.Update(ctx, code.ID, clikgate.ReferralCodeUpdateParams{MaxUses: clikgate.Int(1000), ClearValidUntil: true})
+_, err = client.ReferralCodes.Disable(ctx, radio.ID) // Enable turns it back on
+
+it := client.ReferralCodes.List(clikgate.ReferralCodeListParams{ProgramID: programID, Origin: "custom", Status: "active"})
+for it.Next(ctx) {
+	c := it.Current()
+	if c.Stats != nil {
+		log.Print(c.Code, c.Stats.SignUps, c.Stats.NewPayingCustomers, c.Stats.ConfirmedRevenue) // minor units
+	}
+}
+```
+
+- **Owners:** `ReferralCodeOwnerCustomer(customerID, displayName)` (your customer ID, sent as `customer_user_id`;
+  found or made as a referrer of the programme), `ReferralCodeOwnerReferrer(referrerID)`,
+  `ReferralCodeOwnerPartner(partnerID)`, `ReferralCodeOwnerCampaign(name)` (a new campaign owner) and
+  `ReferralCodeOwnerCampaignReferrer(referrerID)` (an existing one). An owner is found by customer ID only, never by
+  email or phone.
+- **Code or Generate:** a typed `Code` is 4-20 letters and digits (kept in upper case). Neither or both is an
+  `InvalidRequestError` (`code_or_generate`); a code in use is a `ConflictError` (`code_taken`, with 3 free codes in
+  the error's raw `suggestions`). `Suggest` gives one free 8-character code.
+- **Update** sends only the fields set; `ClearValidFrom`, `ClearValidUntil`, `ClearMaxUses` and `ClearLabel` send
+  JSON null and remove them. `Code` and `ProgramID` change only before the first use (`code_locked`). Programme codes
+  (`Origin` `"program"`) are listed too but are read-only here (`program_code_read_only`): change them through the
+  referrer.
+- `Disable` and `Enable` are safe to repeat. A disabled code answers like an unknown code; it is never deleted or
+  given to anyone else.
+- Errors (`errors.Is` with the sentinels): `ErrCustomReferralCodesUnavailable` (a `PermissionError`);
+  `ErrCodeTaken`, `ErrOwnerCodeLimit`, `ErrCodeLocked`, `ErrPartnerInOtherProgram` and `ErrProgramCodeReadOnly` (a
+  `ConflictError`); `ErrCodeOrGenerate`, `ErrInvalidOwner`, `ErrInvalidValidity`, `ErrInvalidPlatforms`,
+  `ErrInvalidCountries` and `ErrInvalidUpdate` (an `InvalidRequestError`); `ErrDailyCodeLimit` (a `RateLimitError`).
+- An empty code ID, programme ID, customer ID or `Check` code, or no `Owner` on `Create`, is an
+  `InvalidRequestError` (`invalid_argument`, `Param` the argument) and nothing is sent. Customer IDs and owner
+  display names are never logged.
 
 ## Privacy, people, installs and codes
 
